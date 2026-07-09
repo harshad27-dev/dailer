@@ -31,7 +31,7 @@ export interface CallStats {
   avgDurationSeconds: number;
 }
 
-const DEFAULT_SERVER_URL = 'http://10.0.2.2:4000'; // Standard Android emulator localhost alias
+const DEFAULT_SERVER_URL = 'http://localhost:4000'; // Physical device via `adb reverse tcp:4000 tcp:4000` (also works for emulator)
 
 export class ApiService {
   static async getServerUrl(): Promise<string> {

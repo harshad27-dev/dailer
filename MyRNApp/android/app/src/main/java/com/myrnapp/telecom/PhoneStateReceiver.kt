@@ -14,14 +14,18 @@ class PhoneStateReceiver : BroadcastReceiver() {
             
             Log.d("PhoneStateReceiver", "Call state changed: $stateString, number: $incomingNumber")
             
+            // Call end (IDLE) is owned by TelecomModule's runtime TelephonyCallback,
+            // which attaches the exact Call Log duration. Emitting IDLE here as well
+            // produced duplicate "0s" call:ended events, so we skip it.
             val state = when (stateString) {
-                TelephonyManager.EXTRA_STATE_IDLE -> "IDLE"
                 TelephonyManager.EXTRA_STATE_OFFHOOK -> "OFFHOOK"
                 TelephonyManager.EXTRA_STATE_RINGING -> "RINGING"
-                else -> "UNKNOWN"
+                else -> null
             }
-            
-            TelecomModule.sendCallStateEvent(state, incomingNumber)
+
+            if (state != null) {
+                TelecomModule.sendCallStateEvent(state, incomingNumber)
+            }
         }
     }
 }

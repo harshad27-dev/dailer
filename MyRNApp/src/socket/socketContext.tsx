@@ -8,9 +8,10 @@ import {
   telecomEventEmitter,
   CallStateEvent,
   clearActiveCallId,
-  startCallRecording,
   stopCallRecording,
   requestDefaultDialer,
+  setNativeServerUrl,
+  setNativeAuthToken,
 } from '../telecom/TelecomBridge';
 
 export type CallStatus =
@@ -84,11 +85,40 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const mockTimerRef = useRef<NodeJS.Timeout | null>(null);
   const fallbackTimerRef = useRef<NodeJS.Timeout | null>(null);
   const callStateRef = useRef<CallStatus>('IDLE');
+  // Wall-clock anchor for the connected call — duration is derived from this,
+  // NOT from a ticking counter (JS timers get throttled while the app is
+  // backgrounded during the GSM call, which produced the "0 seconds" bug).
+  const connectedAtRef = useRef<number | null>(null);
+  // Mirrors of state read inside the long-lived native listener so that effect
+  // does NOT need them in its dependency array (avoids re-subscribing every tick).
+  const activeCallRef = useRef<ActiveCallDetails | null>(null);
+  const socketRef = useRef<Socket | null>(null);
+  const serverUrlRef = useRef<string>('');
+  // Guards against duplicate IDLE events (multiple system sources fire IDLE) so
+  // we only emit ONE call:ended per call instead of extra "0s" entries.
+  const endedCallIdRef = useRef<string | null>(null);
 
-  // Keep callStateRef updated to avoid closure stale state in async callbacks
+  // Compute elapsed connected time from the wall clock (throttle-proof).
+  const computeDuration = (): number => {
+    if (!connectedAtRef.current) return 0;
+    return Math.max(0, Math.round((Date.now() - connectedAtRef.current) / 1000));
+  };
+
+  // Keep refs in sync to avoid stale closures in async/native callbacks
   useEffect(() => {
     callStateRef.current = callState;
   }, [callState]);
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
+  useEffect(() => {
+    socketRef.current = socket;
+  }, [socket]);
+  useEffect(() => {
+    serverUrlRef.current = serverUrl;
+    // Keep native in sync so it can upload recordings on call end without JS.
+    setNativeServerUrl(serverUrl);
+  }, [serverUrl]);
 
   // Initialize URL and Employee session on startup
   useEffect(() => {
@@ -119,6 +149,10 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Socket Connection setup
   const connectSocket = (url: string, token: string) => {
+    // Hand the token to native so a call-end recording upload (which JS doesn't
+    // drive) can authenticate against the recording endpoint.
+    setNativeAuthToken(token);
+
     if (socket) {
       socket.disconnect();
     }
@@ -162,6 +196,8 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
+      // Fresh call — clear the "already ended" guard for the new callId.
+      endedCallIdRef.current = null;
       setActiveCall({
         callId: data.callId,
         customerId: data.customerId,
@@ -208,6 +244,8 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setSocket(null);
       }
       await ApiService.logout();
+      // Clear the token held natively so a stale token can't be used for uploads.
+      setNativeAuthToken('');
       setIsLoggedIn(false);
       setEmployee(null);
       setIsConnected(false);
@@ -227,9 +265,12 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Call duration counter helper
   const startDurationTimer = () => {
     if (durationTimerRef.current) clearInterval(durationTimerRef.current);
+    connectedAtRef.current = Date.now();
     setDuration(0);
+    // Display timer derives elapsed from the wall clock each tick, so even if
+    // the interval is throttled/delayed in the background the value stays correct.
     durationTimerRef.current = setInterval(() => {
-      setDuration((prev) => prev + 1);
+      setDuration(computeDuration());
     }, 1000);
   };
 
@@ -249,20 +290,11 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         console.log('📡 Connected Fallback: Forcing status to CONNECTED (no native CALL_ACTIVE received)');
         setCallState('CONNECTED');
         setActiveCall((prev) => (prev ? { ...prev, connectedAt: new Date() } : null));
-        socket?.emit('call:state_change', { callId, state: 'CONNECTED' });
+        socketRef.current?.emit('call:state_change', { callId, state: 'CONNECTED' });
         await ApiService.updateCallState(callId, 'CONNECTED');
         startDurationTimer();
-
-        // Start recording
-        setTimeout(async () => {
-          try {
-            console.log('🎙️ Connected Fallback: Starting call recording...');
-            await startCallRecording(callId);
-            console.log('🎙️ Connected Fallback: Recording started successfully');
-          } catch (recErr) {
-            console.warn('🎙️ Connected Fallback: Recording start failed:', recErr);
-          }
-        }, 2000);
+        // NOTE: recording is started natively on OFFHOOK (see TelecomModule) — a JS
+        // timer here would be frozen in the background and fire after the call ends.
       }
     }, 8000); // 8 seconds fallback dialing time
   };
@@ -270,6 +302,10 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Cleanup active call
   const cleanupCallSession = (nextState: CallStatus = 'IDLE') => {
     stopDurationTimer();
+    connectedAtRef.current = null;
+    // NOTE: endedCallIdRef is intentionally NOT cleared here. If it were, a native
+    // IDLE arriving ~1.5s after a manual hang-up would no longer be deduped and would
+    // emit a second call:ended. It's reset when the next call starts (call:new).
     if (mockTimerRef.current) {
       clearTimeout(mockTimerRef.current);
       mockTimerRef.current = null;
@@ -358,9 +394,17 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const endCall = async (notes?: string, disposition?: string) => {
     if (!activeCall || !socket) return;
 
+    // Mark this call as ended so the native IDLE that follows the hang-up (it fires
+    // ~1.5s later, once the GSM call actually disconnects) is deduped instead of
+    // emitting a second call:ended.
+    endedCallIdRef.current = activeCall.callId;
+
     stopDurationTimer();
-    const finalDuration = duration;
+    const finalDuration = computeDuration();
     const endedAt = new Date();
+
+    // Stop + upload any in-progress recording before we tear down the session
+    stopCallRecording(serverUrlRef.current).catch(() => {});
 
     // Emit event to socket
     socket.emit('call:ended', {
@@ -410,7 +454,7 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } else {
       // Resume timer
       durationTimerRef.current = setInterval(() => {
-        setDuration((prev) => prev + 1);
+        setDuration(computeDuration());
       }, 1000);
     }
   };
@@ -419,7 +463,11 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsSpeaker(!isSpeaker);
   };
 
-  // Listen to native Broadcast events when in GSM Native Mode
+  // Listen to native Broadcast events when in GSM Native Mode.
+  // NOTE: this listener reads live state via refs (activeCallRef/callStateRef/
+  // socketRef/serverUrlRef) so the effect can subscribe ONCE and stay mounted.
+  // Previously it depended on `duration`, so it tore down and re-subscribed every
+  // second — which both read a stale duration and risked dropping the IDLE event.
   useEffect(() => {
     if (isSimulatorMode || !telecomEventEmitter) return;
 
@@ -429,8 +477,12 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       async (event: CallStateEvent) => {
         console.log('📡 Kotlin Broadcast Event received:', event);
 
+        const active = activeCallRef.current;
+        const currentState = callStateRef.current;
+        const sock = socketRef.current;
+
         // Ensure events relate to our active call
-        if (!activeCall || activeCall.callId !== event.callId) {
+        if (!active || active.callId !== event.callId) {
           console.log('📡 State change ignored (unrecognized callId)');
           return;
         }
@@ -438,11 +490,11 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         switch (event.state) {
           case 'OFFHOOK':
             // PhoneStateReceiver fires OFFHOOK as soon as the employee PLACES the call.
-            if (callState === 'INITIATED') {
+            if (currentState === 'INITIATED') {
               console.log('📡 OFFHOOK: Phone is dialing (not yet answered)');
               setCallState('CALLING');
               // Ensure fallback timer is running
-              startConnectedFallback(activeCall.callId);
+              startConnectedFallback(active.callId);
             }
             break;
 
@@ -454,42 +506,49 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               fallbackTimerRef.current = null;
             }
 
-            if (callState === 'CALLING' || callState === 'INITIATED') {
+            if (currentState === 'CALLING' || currentState === 'INITIATED') {
               console.log('📡 CALL_ACTIVE: Customer answered → CONNECTED');
               setCallState('CONNECTED');
               setActiveCall((prev) => (prev ? { ...prev, connectedAt: new Date() } : null));
-              socket?.emit('call:state_change', { callId: activeCall.callId, state: 'CONNECTED' });
-              await ApiService.updateCallState(activeCall.callId, 'CONNECTED');
+              sock?.emit('call:state_change', { callId: active.callId, state: 'CONNECTED' });
+              await ApiService.updateCallState(active.callId, 'CONNECTED');
               startDurationTimer();
-
-              // ── Start recording 2s after customer answers.
-              const callIdToRecord = activeCall.callId;
-              setTimeout(async () => {
-                try {
-                  console.log('🎙️ Starting recording after customer answered...');
-                  await startCallRecording(callIdToRecord);
-                  console.log('🎙️ Recording started successfully');
-                } catch (recErr) {
-                  console.warn('🎙️ Post-connect recording failed:', recErr);
-                }
-              }, 2000);
+              // Recording is started natively on OFFHOOK (see TelecomModule).
             }
             break;
 
           case 'RINGING':
             setCallState('RINGING');
-            socket?.emit('call:state_change', { callId: activeCall.callId, state: 'RINGING' });
-            await ApiService.updateCallState(activeCall.callId, 'RINGING');
+            sock?.emit('call:state_change', { callId: active.callId, state: 'RINGING' });
+            await ApiService.updateCallState(active.callId, 'RINGING');
             break;
           case 'IDLE':
             // Call disconnected
+            // Dedupe: several system sources emit IDLE for the same call.
+            if (endedCallIdRef.current === active.callId) {
+              console.log('📡 IDLE ignored (already ended this call)');
+              return;
+            }
+            endedCallIdRef.current = active.callId;
             console.log('📡 Call disconnected -> IDLE');
             stopDurationTimer();
-            const finalDuration = duration;
+            // Prefer the exact talk duration from the system Call Log; fall back to
+            // the wall-clock estimate only if the Call Log couldn't be read (-1).
+            const callLogDuration = event.callLogDuration;
+            const finalDuration =
+              typeof callLogDuration === 'number' && callLogDuration >= 0
+                ? callLogDuration
+                : computeDuration();
             const endedAt = new Date();
+            console.log(`📡 IDLE: callLog=${callLogDuration}s, final=${finalDuration}s`);
 
-            socket?.emit('call:ended', {
-              callId: activeCall.callId,
+            // Stop + upload any in-progress recording before teardown.
+            stopCallRecording(serverUrlRef.current)
+              .then((r) => console.log('🎙️ Recording finalized on IDLE:', JSON.stringify(r)))
+              .catch((e) => console.warn('🎙️ Recording finalize failed:', e?.message));
+
+            sock?.emit('call:ended', {
+              callId: active.callId,
               status: 'COMPLETED',
               durationSeconds: finalDuration,
               endedAt,
@@ -497,7 +556,7 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
             try {
               await ApiService.endCall({
-                callId: activeCall.callId,
+                callId: active.callId,
                 status: 'COMPLETED',
                 endedAt,
                 durationSeconds: finalDuration,
@@ -520,7 +579,7 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       console.log('📡 Unsubscribing from Kotlin Native Telecom Events');
       subscription.remove();
     };
-  }, [isSimulatorMode, activeCall, callState, duration, socket]);
+  }, [isSimulatorMode]);
 
   return (
     <SocketContext.Provider

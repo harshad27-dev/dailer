@@ -70,28 +70,14 @@ export const CallScreen: React.FC = () => {
     }
   }, [callState]);
 
-  // Automatically start recording when call connects
+  // Recording is started/stopped entirely natively (TelecomModule, driven by the
+  // call-state listener) because JS timers are frozen while the app is backgrounded
+  // during the GSM call. Here we just reflect that it's recording in the UI.
   useEffect(() => {
     if (callState === 'CONNECTED' && activeCall) {
-      const startAutoRec = async () => {
-        try {
-          if (!isRecording) {
-            console.log('🎙️ CallScreen: Auto-starting call recording on CONNECTED...');
-            const res = await startCallRecording(activeCall.callId);
-            if (res.success) {
-              setIsRecording(true);
-              console.log(`🎙️ CallScreen: Recording active at: ${res.path}`);
-            }
-          }
-        } catch (err) {
-          console.warn('🎙️ CallScreen: Auto-recording failed:', err);
-          // Still mark as recording in UI if socket context already started it
-          setIsRecording(true);
-        }
-      };
-      // 2s delay so socket OFFHOOK handler + native speakerphone routing settles first
-      const timer = setTimeout(startAutoRec, 2000);
-      return () => clearTimeout(timer);
+      setIsRecording(true);
+    } else if (callState === 'IDLE') {
+      setIsRecording(false);
     }
   }, [callState, activeCall]);
 

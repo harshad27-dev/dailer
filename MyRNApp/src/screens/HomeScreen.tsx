@@ -9,10 +9,16 @@ import {
   ActivityIndicator,
   SafeAreaView,
   StatusBar,
+  Alert,
 } from 'react-native';
 import { useSocket } from '../socket/socketContext';
 import { ApiService, CallLog, CallStats } from '../services/api';
-import { checkTelecomPermissions, requestDefaultDialer } from '../telecom/TelecomBridge';
+import {
+  checkTelecomPermissions,
+  requestDefaultDialer,
+  hasAllFilesAccess,
+  requestAllFilesAccess,
+} from '../telecom/TelecomBridge';
 
 export const HomeScreen: React.FC = () => {
   const {
@@ -75,9 +81,28 @@ export const HomeScreen: React.FC = () => {
     }
   };
 
+  // Samsung records real 2-way call audio to /Recordings/Call — reading it needs
+  // "All files access". Prompt once if it's not granted yet.
+  const checkRecordingAccess = async () => {
+    try {
+      const granted = await hasAllFilesAccess();
+      if (!granted) {
+        Alert.alert(
+          'Enable Call Recording Access',
+          'To save call recordings, this app needs "All files access" to read the phone\'s recording folder.\n\nAlso enable: Phone app → Settings → Record calls → Auto record calls.',
+          [
+            { text: 'Later', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => requestAllFilesAccess() },
+          ],
+        );
+      }
+    } catch {}
+  };
+
   useEffect(() => {
     fetchDashboardData();
     checkPermissions();
+    checkRecordingAccess();
   }, []);
 
   const handleRefresh = () => {

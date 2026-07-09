@@ -18,14 +18,16 @@ class CallService : InCallService() {
                 super.onStateChanged(call, state)
                 Log.d("CallService", "📞 Call State Changed: $state")
                 
+                // NOTE: we deliberately do NOT emit IDLE here. Call end is owned by the
+                // runtime TelephonyCallback in TelecomModule, which attaches the exact
+                // Call Log duration. Emitting IDLE here too caused duplicate "0s" events.
                 val reactState = when (state) {
                     Call.STATE_DIALING  -> "CALLING"
                     Call.STATE_RINGING  -> "RINGING"
                     Call.STATE_ACTIVE   -> "CALL_ACTIVE"  // Customer answered — distinct from OFFHOOK
-                    Call.STATE_DISCONNECTED -> "IDLE"
                     else -> null
                 }
-                
+
                 if (reactState != null) {
                     // Emit state back to React Native
                     TelecomModule.sendCallStateEvent(reactState, phoneNumber)
@@ -37,6 +39,7 @@ class CallService : InCallService() {
     override fun onCallRemoved(call: Call) {
         super.onCallRemoved(call)
         Log.d("CallService", "📞 Native Call Removed")
-        TelecomModule.sendCallStateEvent("IDLE", null)
+        // IDLE is emitted by TelecomModule's runtime TelephonyCallback (with Call Log
+        // duration). Not emitting here avoids duplicate call:ended events.
     }
 }

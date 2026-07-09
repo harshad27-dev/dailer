@@ -10,9 +10,15 @@ import android.media.AudioManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.CallLog
+import android.provider.Settings
 import android.telecom.TelecomManager
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import com.facebook.react.bridge.Arguments
@@ -34,6 +40,24 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
     private var mediaRecorder: MediaRecorder? = null
     private var isRecording = false
     private var recordingPath: String? = null
+
+    // Runtime telephony listener — reliable OFFHOOK/IDLE detection, since the
+    // manifest PHONE_STATE receiver is not delivered on some OEMs (e.g. Samsung/A16).
+    private var telephonyManager: TelephonyManager? = null
+    private var telephonyCallback: TelephonyCallback? = null
+    private var phoneStateListener: PhoneStateListener? = null
+    private var lastDialedNumber: String? = null
+    private var lastCallState: Int = TelephonyManager.CALL_STATE_IDLE
+    // Latest known backend URL, so a native call-end can upload without waiting on JS.
+    private var lastServerUrl: String = ""
+    // Latest known auth token (JWT), sent as a Bearer header on native uploads so the
+    // recording endpoint can authenticate a call-end upload that JS didn't initiate.
+    private var lastAuthToken: String = ""
+    // Single shared HTTP client — reused across uploads instead of allocating per call.
+    private val httpClient: OkHttpClient by lazy { OkHttpClient() }
+    // When the current call was placed — used to pick the Samsung recording that
+    // belongs to THIS call (newest .m4a written at/after this time).
+    private var callStartTime: Long = 0L
 
     init {
         instance = this
@@ -84,6 +108,10 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
         if (ActivityCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
             try {
                 context.startActivity(intent)
+                // Register a runtime telephony listener to reliably catch call end.
+                lastDialedNumber = phoneNumber
+                callStartTime = System.currentTimeMillis()
+                registerCallStateListener(context, phoneNumber)
                 val response = Arguments.createMap().apply {
                     putBoolean("success", true)
                     putString("callId", callId)
@@ -137,19 +165,33 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
 
     @ReactMethod
     fun startRecording(callId: String, promise: Promise) {
+        beginRecording(callId, promise)
+    }
+
+    // Starts the recorder. Callable from JS (with a promise) OR natively from the
+    // call-state listener (promise = null). Native invocation is essential because
+    // JS setTimeout is frozen while the app is backgrounded during the GSM call, so
+    // a JS-timer-driven start fires only after the call has already ended.
+    @Synchronized
+    private fun beginRecording(callId: String, promise: Promise?) {
         val context = reactApplicationContext
 
         if (ActivityCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            promise.reject("PERMISSION_DENIED", "RECORD_AUDIO permission is not granted")
+            promise?.reject("PERMISSION_DENIED", "RECORD_AUDIO permission is not granted")
             return
         }
 
         if (isRecording) {
-            promise.reject("ALREADY_RECORDING", "A recording session is already active")
+            promise?.reject("ALREADY_RECORDING", "A recording session is already active")
             return
         }
 
-        val file = File(context.cacheDir, "recording_${callId}.mp4")
+        // Reserve the slot synchronously so a concurrent start can't race in.
+        isRecording = true
+
+        // .m4a — AAC audio (the production standard for voice/call recordings;
+        // plays natively in browsers and every OS file manager).
+        val file = File(context.cacheDir, "recording_${callId}.m4a")
         recordingPath = file.absolutePath
 
         // Run everything on a background thread — NEVER block the main thread
@@ -180,7 +222,6 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                 }
 
                 mediaRecorder = recorder
-                isRecording = true
                 Log.d("TelecomModule", "🎙 Recording started: $recordingPath")
 
                 Handler(Looper.getMainLooper()).post {
@@ -188,14 +229,14 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                         putString("path", recordingPath)
                         putBoolean("success", true)
                     }
-                    promise.resolve(response)
+                    promise?.resolve(response)
                 }
             } catch (e: Exception) {
                 Log.e("TelecomModule", "🎙 Recording failed: ${e.message}")
                 isRecording = false
                 mediaRecorder = null
                 Handler(Looper.getMainLooper()).post {
-                    promise.reject("RECORD_ERROR", "Failed to start recording: ${e.message}")
+                    promise?.reject("RECORD_ERROR", "Failed to start recording: ${e.message}")
                 }
             }
         }.start()
@@ -203,20 +244,34 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
 
     @ReactMethod
     fun stopRecording(serverUrl: String, promise: Promise) {
+        // Remember the URL so a native, call-end-driven stop can also upload.
+        if (serverUrl.isNotBlank()) lastServerUrl = serverUrl
+        stopAndUpload(serverUrl, promise)
+    }
+
+    // Stops the recorder, finalizes the .m4a, and uploads it. `promise` may be null
+    // when invoked internally from the call-end (IDLE) handler.
+    @Synchronized
+    private fun stopAndUpload(serverUrl: String, promise: Promise?) {
         if (!isRecording || mediaRecorder == null) {
             val response = Arguments.createMap().apply {
                 putBoolean("success", false)
                 putString("message", "No active recording to stop")
             }
-            promise.resolve(response)
+            promise?.resolve(response)
             return
         }
 
         try {
-            mediaRecorder?.apply {
-                stop()
-                release()
+            // stop() flushes and writes the container trailer — without it the file
+            // is unplayable ("moov atom not found"). Guard it so a failed stop still
+            // releases the recorder instead of leaking it into the next call.
+            try {
+                mediaRecorder?.stop()
+            } catch (e: Exception) {
+                Log.e("TelecomModule", "🎙 stop() failed (file may be truncated): ${e.message}")
             }
+            mediaRecorder?.release()
             mediaRecorder = null
             isRecording = false
 
@@ -224,40 +279,44 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
             enableSpeakerphone(reactApplicationContext, false)
             val audioManager = reactApplicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             audioManager.mode = AudioManager.MODE_NORMAL
-            
+
             val localPath = recordingPath
             recordingPath = null
-            
+
             if (localPath == null) {
-                promise.reject("FILE_ERROR", "Recording path is null")
+                promise?.reject("FILE_ERROR", "Recording path is null")
                 return
             }
 
             val file = File(localPath)
-            if (!file.exists()) {
-                promise.reject("FILE_ERROR", "Recorded file does not exist at: $localPath")
+            if (!file.exists() || file.length() == 0L) {
+                promise?.reject("FILE_ERROR", "Recorded file missing/empty at: $localPath")
                 return
             }
 
-            Log.d("TelecomModule", "🎙 Uploading recording: $localPath (${file.length()} bytes)")
+            // Normalize host the same way as the native harvest upload — OkHttp can't
+            // resolve the literal "localhost" that JS/socket.io uses, so map it to
+            // 127.0.0.1 (works over `adb reverse`).
+            val uploadUrl = serverUrl.replace("localhost", "127.0.0.1")
+            Log.d("TelecomModule", "🎙 Uploading recording: $localPath (${file.length()} bytes) → $uploadUrl")
             val callId = activeCallId ?: "UNKNOWN"
 
             // Upload on background thread
             Thread {
                 try {
-                    val client = OkHttpClient()
                     val requestBody = file.asRequestBody("audio/mp4".toMediaTypeOrNull())
-                    val request = Request.Builder()
-                        .url("$serverUrl/api/calls/$callId/recording")
+                    val builder = Request.Builder()
+                        .url("$uploadUrl/api/calls/$callId/recording")
                         .post(requestBody)
                         .addHeader("Content-Type", "audio/mp4")
-                        .build()
-
-                    client.newCall(request).execute().use { response ->
+                    if (lastAuthToken.isNotBlank()) {
+                        builder.addHeader("Authorization", "Bearer $lastAuthToken")
+                    }
+                    httpClient.newCall(builder.build()).execute().use { response ->
                         if (!response.isSuccessful) {
                             Log.e("TelecomModule", "🎙 Upload failed: ${response.code}")
                             Handler(Looper.getMainLooper()).post {
-                                promise.reject("UPLOAD_FAILED", "Server error: ${response.code} ${response.message}")
+                                promise?.reject("UPLOAD_FAILED", "Server error: ${response.code} ${response.message}")
                             }
                             return@Thread
                         }
@@ -272,25 +331,27 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                                 putString("path", localPath)
                                 putString("serverResponse", responseBody)
                             }
-                            promise.resolve(result)
+                            promise?.resolve(result)
                         }
                     }
                 } catch (e: IOException) {
+                    Log.e("TelecomModule", "🎙 Upload network error: ${e.message}")
                     Handler(Looper.getMainLooper()).post {
-                        promise.reject("UPLOAD_FAILED", "Network error: ${e.message}")
+                        promise?.reject("UPLOAD_FAILED", "Network error: ${e.message}")
                     }
                 } catch (e: Exception) {
+                    Log.e("TelecomModule", "🎙 Upload error: ${e.message}")
                     Handler(Looper.getMainLooper()).post {
-                        promise.reject("UPLOAD_FAILED", "Upload error: ${e.message}")
+                        promise?.reject("UPLOAD_FAILED", "Upload error: ${e.message}")
                     }
                 }
             }.start()
 
         } catch (e: java.lang.Exception) {
-            Log.e("TelecomModule", "🎙 stopRecording error: ${e.message}")
+            Log.e("TelecomModule", "🎙 stopAndUpload error: ${e.message}")
             mediaRecorder = null
             isRecording = false
-            promise.reject("STOP_RECORD_ERROR", "Failed to stop recording: ${e.message}")
+            promise?.reject("STOP_RECORD_ERROR", "Failed to stop recording: ${e.message}")
         }
     }
 
@@ -302,6 +363,280 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
     @ReactMethod
     fun clearActiveCallId() {
         activeCallId = null
+    }
+
+    @ReactMethod
+    fun setServerUrl(url: String) {
+        if (url.isNotBlank()) lastServerUrl = url
+    }
+
+    @ReactMethod
+    fun setAuthToken(token: String) {
+        // May be cleared on logout (empty string) — store as-is.
+        lastAuthToken = token
+    }
+
+    // ── Runtime telephony call-state listener ──────────────────────────────
+    // Registered when a call is placed. Fires OFFHOOK when dialing begins and
+    // IDLE when the call ends. On IDLE we read the system Call Log to obtain the
+    // exact talk duration (0 for unanswered calls), then emit it to JS.
+    private fun registerCallStateListener(context: Context, number: String) {
+        try {
+            // Tear down any listener left over from a previous call. Without this, a call
+            // that was cancelled before OFFHOOK (so IDLE never triggered the teardown)
+            // leaves its callback registered, and each new call orphans another one.
+            unregisterCallStateListener()
+
+            lastCallState = TelephonyManager.CALL_STATE_IDLE
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+            telephonyManager = tm
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                    override fun onCallStateChanged(state: Int) {
+                        handleCallState(state, number)
+                    }
+                }
+                telephonyCallback = cb
+                tm.registerTelephonyCallback(context.mainExecutor, cb)
+            } else {
+                val listener = object : PhoneStateListener() {
+                    @Deprecated("Deprecated in Java")
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                        handleCallState(state, phoneNumber ?: number)
+                    }
+                }
+                phoneStateListener = listener
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+            }
+            Log.d("TelecomModule", "📞 Runtime call-state listener registered for $number")
+        } catch (e: Exception) {
+            Log.e("TelecomModule", "Failed to register call-state listener: ${e.message}")
+        }
+    }
+
+    private fun unregisterCallStateListener() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                telephonyCallback?.let { telephonyManager?.unregisterTelephonyCallback(it) }
+            } else {
+                phoneStateListener?.let {
+                    @Suppress("DEPRECATION")
+                    telephonyManager?.listen(it, PhoneStateListener.LISTEN_NONE)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("TelecomModule", "Failed to unregister call-state listener: ${e.message}")
+        }
+        telephonyCallback = null
+        phoneStateListener = null
+    }
+
+    private fun handleCallState(state: Int, number: String) {
+        when (state) {
+            TelephonyManager.CALL_STATE_OFFHOOK -> {
+                Log.d("TelecomModule", "📞 Runtime state: OFFHOOK")
+                lastCallState = state
+                sendCallStateEvent("OFFHOOK", number, -1)
+                // NOTE: we no longer record via our own mic — on this OS a 3rd-party app
+                // only captures silence during a call. Instead we harvest Samsung's own
+                // system recording on call end (see harvestSamsungRecording in IDLE).
+            }
+            TelephonyManager.CALL_STATE_RINGING -> {
+                lastCallState = state
+                sendCallStateEvent("RINGING", number, -1)
+            }
+            TelephonyManager.CALL_STATE_IDLE -> {
+                // Only an end if we had actually gone off-hook/ringing. The listener
+                // also fires IDLE immediately on registration — ignore that one.
+                if (lastCallState == TelephonyManager.CALL_STATE_OFFHOOK ||
+                    lastCallState == TelephonyManager.CALL_STATE_RINGING) {
+                    Log.d("TelecomModule", "📞 Runtime state: IDLE (call ended) — harvesting Samsung recording + reading Call Log")
+                    lastCallState = state
+                    unregisterCallStateListener()
+                    val endedCallId = activeCallId
+                    // Harvest Samsung's system call recording (real 2-way audio) and upload it.
+                    if (endedCallId != null) {
+                        harvestSamsungRecording(endedCallId, lastServerUrl, callStartTime)
+                    }
+                    // Read the Call Log slightly after IDLE so the system has written the entry.
+                    Thread {
+                        try { Thread.sleep(1500) } catch (_: InterruptedException) {}
+                        val duration = getLastCallDuration(reactApplicationContext, number)
+                        Log.d("TelecomModule", "📞 Call Log duration = ${duration}s")
+                        Handler(Looper.getMainLooper()).post {
+                            sendCallStateEvent("IDLE", number, duration)
+                        }
+                    }.start()
+                } else {
+                    lastCallState = state
+                }
+            }
+        }
+    }
+
+    // Reads the DURATION (seconds) of the just-ended call from the system Call Log.
+    // Scans the most recent entries and picks the one that matches the dialed number
+    // (compared by trailing digits, so country-code/formatting differences don't
+    // matter) rather than blindly trusting the newest row — an unrelated incoming
+    // call landing in the gap would otherwise hijack the duration. Falls back to the
+    // newest row if no number matches, and returns -1 if the log can't be read (JS
+    // then uses its wall-clock estimate).
+    private fun getLastCallDuration(context: Context, dialedNumber: String?): Int {
+        if (ActivityCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+            return -1
+        }
+        val wanted = digitsTail(dialedNumber)
+        return try {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.DURATION, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.NUMBER),
+                null,
+                null,
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                val durIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+                val numIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
+                var newestDuration = -1
+                var scanned = 0
+                // Only inspect the 10 most recent rows — the just-ended call is among them.
+                while (cursor.moveToNext() && scanned < 10) {
+                    scanned++
+                    val dur = cursor.getInt(durIdx)
+                    if (newestDuration == -1) newestDuration = dur  // remember the first (newest) row
+                    val rowTail = digitsTail(cursor.getString(numIdx))
+                    if (wanted.isNotEmpty() && rowTail.isNotEmpty() &&
+                        (rowTail.endsWith(wanted) || wanted.endsWith(rowTail))) {
+                        return@use dur
+                    }
+                }
+                newestDuration
+            } ?: -1
+        } catch (e: Exception) {
+            Log.e("TelecomModule", "Failed to read Call Log: ${e.message}")
+            -1
+        }
+    }
+
+    // Last up-to-7 digits of a phone number (digits only), used for loose matching.
+    private fun digitsTail(number: String?): String {
+        val digits = number?.filter { it.isDigit() } ?: ""
+        return if (digits.length > 7) digits.takeLast(7) else digits
+    }
+
+    // ── Samsung call-recording harvest ─────────────────────────────────────
+    // Samsung's system dialer records real 2-way call audio (a 3rd-party app can
+    // only capture silence). We read its output file after the call and upload it.
+
+    @ReactMethod
+    fun hasAllFilesAccess(promise: Promise) {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+        promise.resolve(granted)
+    }
+
+    @ReactMethod
+    fun requestAllFilesAccess(promise: Promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${reactApplicationContext.packageName}")
+                ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                reactApplicationContext.startActivity(intent)
+                promise.resolve("REQUESTED")
+            } else {
+                promise.resolve("ALREADY_GRANTED")
+            }
+        } catch (e: Exception) {
+            promise.reject("ERR", e.message)
+        }
+    }
+
+    // Finds Samsung's recording for the just-ended call and uploads it. Retries for a
+    // while because the system writes the file a moment AFTER the call disconnects.
+    private fun harvestSamsungRecording(callId: String, serverUrl: String, startedAt: Long) {
+        Thread {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                    Log.w("TelecomModule", "🎙 No All-files access — cannot harvest Samsung recording. Grant it in Settings.")
+                    return@Thread
+                }
+
+                val dirs = listOf(
+                    File("/storage/emulated/0/Recordings/Call"),
+                    File("/storage/emulated/0/Call")
+                )
+
+                var found: File? = null
+                // Up to ~15s of retries; the file appears shortly after hang-up.
+                for (attempt in 0 until 10) {
+                    try { Thread.sleep(1500) } catch (_: InterruptedException) {}
+
+                    // Only consider files written for THIS call — i.e. modified at/after
+                    // the call started (small negative tolerance for clock skew). This
+                    // stops a previous call's recording from being re-uploaded when the
+                    // new file hasn't landed yet.
+                    val candidates = dirs.filter { it.isDirectory }
+                        .flatMap { dir -> dir.listFiles { f -> f.isFile && f.name.endsWith(".m4a", true) }?.toList() ?: emptyList() }
+                        .filter { it.lastModified() >= startedAt - 5000 && it.length() > 0L }
+                        .sortedByDescending { it.lastModified() }
+
+                    if (candidates.isNotEmpty()) {
+                        Log.d("TelecomModule", "🎙 Harvest attempt $attempt — candidates (startedAt=$startedAt): " +
+                            candidates.joinToString { "${it.name}[mtime=${it.lastModified()},${it.length()}B]" })
+                    }
+
+                    found = candidates.firstOrNull()
+                    if (found != null) break
+                }
+
+                if (found == null) {
+                    Log.w("TelecomModule", "🎙 No Samsung recording found for $callId (is auto call recording ON?)")
+                    return@Thread
+                }
+
+                Log.d("TelecomModule", "🎙 Harvested Samsung recording for $callId: ${found.name} " +
+                    "(${found.length()} bytes, mtime=${found.lastModified()}, startedAt=$startedAt)")
+                uploadRecordingFile(found, callId, serverUrl)
+            } catch (e: Exception) {
+                Log.e("TelecomModule", "🎙 Harvest failed: ${e.message}")
+            }
+        }.start()
+    }
+
+    // Uploads a recording file to the backend. Runs on the caller's background thread.
+    // Note: native OkHttp can't resolve the literal host "localhost" (JS/socket.io can),
+    // so we normalize it to 127.0.0.1, which works over `adb reverse`.
+    private fun uploadRecordingFile(file: File, callId: String, serverUrl: String) {
+        val url = serverUrl.replace("localhost", "127.0.0.1")
+        if (url.isBlank()) {
+            Log.e("TelecomModule", "🎙 No server URL set — cannot upload ${file.name}")
+            return
+        }
+        try {
+            val requestBody = file.asRequestBody("audio/mp4".toMediaTypeOrNull())
+            val builder = Request.Builder()
+                .url("$url/api/calls/$callId/recording")
+                .post(requestBody)
+                .addHeader("Content-Type", "audio/mp4")
+            if (lastAuthToken.isNotBlank()) {
+                builder.addHeader("Authorization", "Bearer $lastAuthToken")
+            }
+            httpClient.newCall(builder.build()).execute().use { response ->
+                if (response.isSuccessful) {
+                    Log.d("TelecomModule", "🎙 Upload success (${file.name}): ${response.body?.string()}")
+                } else {
+                    Log.e("TelecomModule", "🎙 Upload failed (${file.name}): ${response.code} ${response.message}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("TelecomModule", "🎙 Upload error (${file.name}): ${e.message}")
+        }
     }
 
     // ── Speakerphone helper: uses modern API on Android 12+, legacy below ──
@@ -337,7 +672,7 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
         private var instance: TelecomModule? = null
         var activeCallId: String? = null
 
-        fun sendCallStateEvent(state: String, incomingNumber: String?) {
+        fun sendCallStateEvent(state: String, incomingNumber: String?, callLogDuration: Int = -1) {
             val currentInstance = instance ?: return
             val context = currentInstance.reactApplicationContext
             if (context.hasActiveCatalystInstance()) {
@@ -345,6 +680,7 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                     putString("state", state)
                     putString("incomingNumber", incomingNumber ?: "")
                     putString("callId", activeCallId ?: "")
+                    putInt("callLogDuration", callLogDuration)
                     putDouble("timestamp", System.currentTimeMillis().toDouble())
                 }
                 context

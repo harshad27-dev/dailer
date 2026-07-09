@@ -36,29 +36,25 @@ router.post('/start', auth, async (req, res) => {
       });
     }
 
-    // Check if employee already has an active call
+    // Self-heal: a user can only be on one GSM call at a time, so any lingering
+    // "active" record here is stale (a prior call whose end event was lost, e.g. the
+    // mobile socket dropped). Auto-close it instead of hard-blocking the next call.
+    const ACTIVE_STATES = ['INITIATED', 'CALLING', 'RINGING', 'CONNECTED'];
     if (mongoose.connection.readyState === 1) {
-      const activeCall = await CallHistory.findOne({
-        employee: employeeId,
-        status: { $in: ['INITIATED', 'CALLING', 'RINGING', 'CONNECTED'] }
-      });
-      if (activeCall) {
-        return res.status(409).json({
-          success: false,
-          error: { code: 'CALL_IN_PROGRESS', message: 'You already have an active call' }
-        });
+      const closed = await CallHistory.updateMany(
+        { employee: employeeId, status: { $in: ACTIVE_STATES } },
+        { $set: { status: 'COMPLETED', endedAt: new Date() } }
+      );
+      if (closed.modifiedCount > 0) {
+        console.log(`⚠️  Auto-closed ${closed.modifiedCount} stale active call(s) for ${req.employee.employeeId}`);
       }
     } else {
-      const activeCall = mockDb.callHistory.find(c => 
-        c.employee._id === employeeId.toString() && 
-        ['INITIATED', 'CALLING', 'RINGING', 'CONNECTED'].includes(c.status)
-      );
-      if (activeCall) {
-        return res.status(409).json({
-          success: false,
-          error: { code: 'CALL_IN_PROGRESS', message: 'You already have an active call' }
-        });
-      }
+      mockDb.callHistory.forEach(c => {
+        if (c.employee._id === employeeId.toString() && ACTIVE_STATES.includes(c.status)) {
+          c.status = 'COMPLETED';
+          c.endedAt = new Date();
+        }
+      });
     }
 
     // Get customer
@@ -229,6 +225,15 @@ router.put('/:callId/state', auth, async (req, res) => {
         });
       }
 
+      // Never resurrect a finished call. A "connected fallback" timer on the phone can
+      // fire late (JS timers are frozen while the app is backgrounded during the call)
+      // and would otherwise downgrade a COMPLETED call back to CONNECTED.
+      const TERMINAL = ['COMPLETED', 'FAILED', 'MISSED', 'REJECTED', 'BUSY', 'NO_ANSWER'];
+      const ACTIVE = ['INITIATED', 'CALLING', 'RINGING', 'CONNECTED'];
+      if (TERMINAL.includes(call.status) && ACTIVE.includes(state)) {
+        return res.json({ success: true, data: { callId: call.callId, status: call.status, ignored: true } });
+      }
+
       call.status = state;
       switch (state) {
         case 'CALLING': call.callingAt = ts; break;
@@ -374,27 +379,38 @@ router.get('/stats', auth, async (req, res) => {
 });
 
 // ── POST /api/calls/:callId/recording — Upload call recording binary ──
-router.post('/:callId/recording', express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
+// Authenticated (native uploader sends the employee's Bearer token). callId is
+// validated against a strict charset so it can never traverse out of /uploads.
+router.post('/:callId/recording', auth, express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
   try {
     const fs = require('fs');
     const path = require('path');
     const { callId } = req.params;
-    
+
+    // Reject anything that isn't a plain call id — blocks path traversal (`../`),
+    // absolute paths, and any character that could escape the uploads directory.
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(callId)) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_CALL_ID', message: 'Invalid callId' }
+      });
+    }
+
     const uploadsDir = path.join(__dirname, '../../uploads');
     if (!fs.existsSync(uploadsDir)) {
       fs.mkdirSync(uploadsDir, { recursive: true });
     }
 
-    const filePath = path.join(uploadsDir, `recording_${callId}.mp4`);
+    const filePath = path.join(uploadsDir, `recording_${callId}.m4a`);
     fs.writeFileSync(filePath, req.body);
-    
+
     const fileSize = fs.statSync(filePath).size;
-    const recordingUrl = `/uploads/recording_${callId}.mp4`;
+    const recordingUrl = `/uploads/recording_${callId}.m4a`;
     console.log(`💾 Saved call recording: ${filePath} (${(fileSize / 1024).toFixed(1)} KB)`);
 
     // Update in MongoDB or Mock DB
     if (mongoose.connection.readyState === 1) {
-      await CallHistory.findOneAndUpdate({ callId }, { callNotes: `[Recording Uploaded]\n${recordingUrl}` }).catch(() => {});
+      await CallHistory.findOneAndUpdate({ callId }, { recordingUrl }).catch(() => {});
     } else {
       const call = mockDb.callHistory.find(c => c.callId === callId);
       if (call) {
@@ -419,7 +435,5 @@ router.post('/:callId/recording', express.raw({ type: '*/*', limit: '50mb' }), a
     res.status(500).json({ success: false, error: { message: 'Failed to upload recording' } });
   }
 });
-
-module.exports = router;
 
 module.exports = router;

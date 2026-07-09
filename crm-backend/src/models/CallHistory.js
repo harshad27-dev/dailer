@@ -69,6 +69,7 @@ const callHistorySchema = new mongoose.Schema({
 
   // ── Post-Call Data ──
   callNotes: String,
+  recordingUrl: String,
   disposition: {
     type: String,
     enum: ['interested', 'not_interested', 'callback', 'closed', 'no_response', null],

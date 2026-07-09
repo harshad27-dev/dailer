@@ -15,9 +15,9 @@ import { useSocket } from '../socket/socketContext';
 
 export const LoginScreen: React.FC = () => {
   const { login, serverUrl, updateServerUrl } = useSocket();
-  const [url, setUrl] = useState(serverUrl);
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
+  const [url, setUrl] = useState(serverUrl || 'http://localhost:4000');
+  const [email, setEmail] = useState('harshad@crm.com');
+  const [password, setPassword] = useState('password123');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [urlSaved, setUrlSaved] = useState(false);
@@ -42,7 +42,7 @@ export const LoginScreen: React.FC = () => {
     try {
       setError(null);
       setLoading(true);
-      await login(email.trim(), password);
+      await login(email.trim(), password.trim());
     } catch (err: any) {
       setError(err.message || 'Authentication failed. Please verify credentials.');
     } finally {
