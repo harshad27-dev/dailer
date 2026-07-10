@@ -2,6 +2,7 @@ package com.myrnapp.telecom
 
 import android.Manifest
 import android.app.role.RoleManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -557,6 +558,107 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
         }
     }
 
+    // Opens the Samsung Phone (dialer) app DIRECTLY so the user can enable Record calls
+    // (Phone → ⋮ → Settings → Record calls → Auto record calls). We launch explicit Samsung
+    // components via try/catch — NOT resolveActivity — so Android never pops an "open with"
+    // dialer chooser and we never silently land on the wrong screen. Samsung guards the
+    // toggle behind signature permissions, so no third-party app can flip it directly.
+    @ReactMethod
+    fun openCallRecordingSettings(promise: Promise) {
+        val ctx = reactApplicationContext
+        val pm = ctx.packageManager
+        val candidates: List<Pair<String, () -> Intent?>> = listOf(
+            // Samsung Phone (dialer) home — explicit component, opens straight into it.
+            "com.samsung.android.dialer/.DialtactsActivity" to {
+                Intent().setClassName("com.samsung.android.dialer", "com.samsung.android.dialer.DialtactsActivity")
+            },
+            // The dialer's own launcher entry (component name can vary across One UI versions).
+            "dialer.launch" to { pm.getLaunchIntentForPackage("com.samsung.android.dialer") },
+            // In-call UI package as another Samsung fallback.
+            "incallui.launch" to { pm.getLaunchIntentForPackage("com.samsung.android.incallui") },
+        )
+        for ((label, make) in candidates) {
+            try {
+                val intent = (make() ?: continue).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                ctx.startActivity(intent) // throws ActivityNotFoundException if not present
+                promise.resolve(label)
+                return
+            } catch (_: ActivityNotFoundException) { /* try next */ }
+              catch (_: Exception) { /* try next */ }
+        }
+        // Fallback: Samsung call-settings screen (a single explicit Samsung activity — still
+        // no chooser). Some One UI builds surface Record calls from here.
+        try {
+            val intent = Intent("android.telecom.action.SHOW_CALL_SETTINGS")
+                .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            ctx.startActivity(intent)
+            promise.resolve("CALL_SETTINGS")
+            return
+        } catch (_: Exception) { /* fall through */ }
+        // Last resort: this app's details page.
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${ctx.packageName}")
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            ctx.startActivity(intent)
+            promise.resolve("APP_DETAILS_FALLBACK")
+        } catch (e: Exception) {
+            promise.reject("NO_SETTINGS", "Could not open Samsung dialer: ${e.message}")
+        }
+    }
+
+    // Best-effort read of whether Samsung "Auto record calls" is on. The toggle itself is
+    // not readable by a third-party app, so we infer from whether recordings actually exist
+    // in the system recording folder. Returns fields; JS turns them into a status label.
+    //   hasAccess   – All-files access granted (needed to see the folder at all)
+    //   dirExists   – the /Recordings/Call folder exists
+    //   count       – number of .m4a recordings present
+    //   latestMtime – newest recording's modified time (ms), 0 if none
+    @ReactMethod
+    fun getAutoRecordingStatus(promise: Promise) {
+        val result = Arguments.createMap()
+
+        // Authoritative + live: Samsung stores the "Auto record calls" master toggle here
+        // and it updates the instant the user flips it. 1 = on, 0 = off, -1 = setting not
+        // present (e.g. non-Samsung device — caller then falls back to the folder scan).
+        // Reading Settings.System needs no special permission (only writing would).
+        val autoRecordSetting = try {
+            Settings.System.getInt(reactApplicationContext.contentResolver, "record_calls_automatically_on_off", -1)
+        } catch (e: Exception) { -1 }
+        result.putInt("autoRecordSetting", autoRecordSetting)
+
+        val hasAccess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else true
+        result.putBoolean("hasAccess", hasAccess)
+
+        var dirExists = false
+        var count = 0
+        var latestMtime = 0L
+        if (hasAccess) {
+            val dirs = listOf(
+                File("/storage/emulated/0/Recordings/Call"),
+                File("/storage/emulated/0/Call")
+            )
+            for (dir in dirs) {
+                if (dir.isDirectory) {
+                    dirExists = true
+                    val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".m4a", true) && f.length() > 0L }
+                    if (files != null) {
+                        count += files.size
+                        val newest = files.maxByOrNull { it.lastModified() }?.lastModified() ?: 0L
+                        if (newest > latestMtime) latestMtime = newest
+                    }
+                }
+            }
+        }
+        result.putBoolean("dirExists", dirExists)
+        result.putInt("count", count)
+        result.putDouble("latestMtime", latestMtime.toDouble())
+        promise.resolve(result)
+    }
+
     // Finds Samsung's recording for the just-ended call and uploads it. Retries for a
     // while because the system writes the file a moment AFTER the call disconnects.
     private fun harvestSamsungRecording(callId: String, serverUrl: String, startedAt: Long) {
@@ -597,11 +699,18 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
 
                 if (found == null) {
                     Log.w("TelecomModule", "🎙 No Samsung recording found for $callId (is auto call recording ON?)")
+                    // All-files access IS granted (checked above) yet nothing materialized —
+                    // the strongest signal that Samsung "Auto record calls" is OFF. Tell JS
+                    // so it can prompt the user to enable it.
+                    sendRecordingMissingEvent(callId)
                     return@Thread
                 }
 
                 Log.d("TelecomModule", "🎙 Harvested Samsung recording for $callId: ${found.name} " +
                     "(${found.length()} bytes, mtime=${found.lastModified()}, startedAt=$startedAt)")
+                // A recording materialized → Samsung "Auto record calls" is ON. Tell JS so
+                // the dashboard status reflects reality.
+                sendRecordingSavedEvent(callId)
                 uploadRecordingFile(found, callId, serverUrl)
             } catch (e: Exception) {
                 Log.e("TelecomModule", "🎙 Harvest failed: ${e.message}")
@@ -686,6 +795,37 @@ class TelecomModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                 context
                     .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
                     .emit("onCallStateChanged", params)
+            }
+        }
+
+        // Fired when a call ended, All-files access was granted, but no Samsung recording
+        // file was ever produced — i.e. "Auto record calls" is almost certainly OFF. JS
+        // uses this to prompt the user to enable it.
+        fun sendRecordingMissingEvent(callId: String) {
+            val currentInstance = instance ?: return
+            val context = currentInstance.reactApplicationContext
+            if (context.hasActiveCatalystInstance()) {
+                val params: WritableMap = Arguments.createMap().apply {
+                    putString("callId", callId)
+                }
+                context
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("onRecordingMissing", params)
+            }
+        }
+
+        // Fired when a Samsung recording WAS found for a just-ended call — i.e. "Auto record
+        // calls" is ON. JS uses this to flip the dashboard status to Active.
+        fun sendRecordingSavedEvent(callId: String) {
+            val currentInstance = instance ?: return
+            val context = currentInstance.reactApplicationContext
+            if (context.hasActiveCatalystInstance()) {
+                val params: WritableMap = Arguments.createMap().apply {
+                    putString("callId", callId)
+                }
+                context
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("onRecordingSaved", params)
             }
         }
     }

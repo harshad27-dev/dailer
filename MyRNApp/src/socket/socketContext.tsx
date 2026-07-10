@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
-import { Platform, PermissionsAndroid } from 'react-native';
+import { Platform, PermissionsAndroid, Alert } from 'react-native';
 import { io, Socket } from 'socket.io-client';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ApiService, EmployeeInfo } from '../services/api';
@@ -12,6 +12,7 @@ import {
   requestDefaultDialer,
   setNativeServerUrl,
   setNativeAuthToken,
+  openCallRecordingSettings,
 } from '../telecom/TelecomBridge';
 
 export type CallStatus =
@@ -94,9 +95,18 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const activeCallRef = useRef<ActiveCallDetails | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const serverUrlRef = useRef<string>('');
+  // Latest simulator-mode value, read inside the socket 'call:new' listener (registered
+  // once at connect time) so auto-connect respects a mode toggled after login.
+  const isSimulatorModeRef = useRef<boolean>(false);
   // Guards against duplicate IDLE events (multiple system sources fire IDLE) so
   // we only emit ONE call:ended per call instead of extra "0s" entries.
   const endedCallIdRef = useRef<string | null>(null);
+  // Duration (s) of the most recently ended call — lets the "recording missing"
+  // handler ignore unanswered/short calls (which Samsung wouldn't record anyway).
+  const lastCallDurationRef = useRef<number>(0);
+  // Show the "enable auto recording" popup at most once per app session so a run of
+  // calls without recording doesn't nag the user repeatedly.
+  const recordingPromptShownRef = useRef<boolean>(false);
 
   // Compute elapsed connected time from the wall clock (throttle-proof).
   const computeDuration = (): number => {
@@ -119,6 +129,9 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // Keep native in sync so it can upload recordings on call end without JS.
     setNativeServerUrl(serverUrl);
   }, [serverUrl]);
+  useEffect(() => {
+    isSimulatorModeRef.current = isSimulatorMode;
+  }, [isSimulatorMode]);
 
   // Initialize URL and Employee session on startup
   useEffect(() => {
@@ -198,18 +211,23 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       // Fresh call — clear the "already ended" guard for the new callId.
       endedCallIdRef.current = null;
-      setActiveCall({
+      const incoming: ActiveCallDetails = {
         callId: data.callId,
         customerId: data.customerId,
         customerName: data.customerName,
         customerPhone: data.customerPhone,
         initiatedAt: new Date(),
-      });
+      };
+      setActiveCall(incoming);
       setCallState('INITIATED');
       setIsMuted(false);
       setIsOnHold(false);
       setIsSpeaker(false);
       setDuration(0);
+
+      // Auto-connect: no accept/decline step — place the call immediately. Pass the
+      // call + socket explicitly so we don't depend on not-yet-committed React state.
+      performConnect(incoming, newSocket);
     });
 
     // Inbound: CRM cancelled the call
@@ -320,37 +338,38 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   // Action: Accept Call Request
-  const acceptCall = async () => {
-    if (!activeCall || !socket) return;
-
+  // Connects a call immediately (no accept/decline gate). Takes the call + socket
+  // explicitly so it can run straight from the 'call:new' listener, before React state
+  // has committed. Reads simulator mode from a ref to avoid a stale-closure value.
+  const performConnect = async (call: ActiveCallDetails, sock: Socket) => {
     try {
-      socket.emit('call:accepted', { callId: activeCall.callId });
+      sock.emit('call:accepted', { callId: call.callId });
       setCallState('CALLING');
 
       // Update DB state
-      await ApiService.updateCallState(activeCall.callId, 'CALLING');
+      await ApiService.updateCallState(call.callId, 'CALLING');
 
-      if (isSimulatorMode) {
+      if (isSimulatorModeRef.current) {
         // Simulate phone transitions
         mockTimerRef.current = setTimeout(async () => {
           // Transit to RINGING
           setCallState('RINGING');
-          socket.emit('call:state_change', { callId: activeCall.callId, state: 'RINGING' });
-          await ApiService.updateCallState(activeCall.callId, 'RINGING');
+          sock.emit('call:state_change', { callId: call.callId, state: 'RINGING' });
+          await ApiService.updateCallState(call.callId, 'RINGING');
 
           mockTimerRef.current = setTimeout(async () => {
             // Transit to CONNECTED
             setCallState('CONNECTED');
             setActiveCall(prev => prev ? { ...prev, connectedAt: new Date() } : null);
-            socket.emit('call:state_change', { callId: activeCall.callId, state: 'CONNECTED' });
-            await ApiService.updateCallState(activeCall.callId, 'CONNECTED');
+            sock.emit('call:state_change', { callId: call.callId, state: 'CONNECTED' });
+            await ApiService.updateCallState(call.callId, 'CONNECTED');
             startDurationTimer();
           }, 3000); // 3s ringing
         }, 2000); // 2s calling
       } else {
         // Request runtime permissions on Android
         if (Platform.OS === 'android') {
-          console.log('📡 Requesting Android permissions at call acceptance...');
+          console.log('📡 Requesting Android permissions before dialing...');
           const granted = await PermissionsAndroid.requestMultiple([
             PermissionsAndroid.PERMISSIONS.CALL_PHONE,
             PermissionsAndroid.PERMISSIONS.READ_PHONE_STATE,
@@ -370,17 +389,23 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         // Place physical GSM call via Kotlin Native Module
-        console.log(`📱 Triggering Native GSM Dialing for: ${activeCall.customerPhone}`);
-        await placeGsmCall(activeCall.customerPhone, activeCall.callId);
+        console.log(`📱 Triggering Native GSM Dialing for: ${call.customerPhone}`);
+        await placeGsmCall(call.customerPhone, call.callId);
         setCallState('CALLING');
         // Start connected fallback timer to ensure call starts recording even without Default Dialer
-        startConnectedFallback(activeCall.callId);
+        startConnectedFallback(call.callId);
       }
     } catch (error: any) {
-      console.error('Accept call failed:', error);
-      socket.emit('call:failed', { callId: activeCall.callId, error: error.message });
+      console.error('Connect call failed:', error);
+      sock.emit('call:failed', { callId: call.callId, error: error.message });
       cleanupCallSession('FAILED');
     }
+  };
+
+  // Kept for API compatibility; calls now auto-connect, but this still works if invoked.
+  const acceptCall = async () => {
+    if (!activeCall || !socket) return;
+    await performConnect(activeCall, socket);
   };
 
   // Action: Decline Call Request
@@ -540,6 +565,7 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 ? callLogDuration
                 : computeDuration();
             const endedAt = new Date();
+            lastCallDurationRef.current = finalDuration;
             console.log(`📡 IDLE: callLog=${callLogDuration}s, final=${finalDuration}s`);
 
             // Stop + upload any in-progress recording before teardown.
@@ -578,6 +604,55 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => {
       console.log('📡 Unsubscribing from Kotlin Native Telecom Events');
       subscription.remove();
+    };
+  }, [isSimulatorMode]);
+
+  // ── Auto-recording watchdog ────────────────────────────────────────────────
+  // Native fires 'onRecordingMissing' when a call ended, All-files access was granted,
+  // yet Samsung produced no recording file — the tell-tale of "Auto record calls" being
+  // OFF. Samsung guards that toggle behind signature permissions, so we can't flip it;
+  // instead we prompt the user and deep-link them to the setting. Gated to answered calls
+  // (Samsung wouldn't record an unanswered call anyway) and shown once per session.
+  useEffect(() => {
+    if (isSimulatorMode || !telecomEventEmitter) return;
+
+    // A recording DID materialize → auto-record is on. Persist as ground truth so the
+    // dashboard can show an accurate status.
+    const savedSub = telecomEventEmitter.addListener(
+      'onRecordingSaved',
+      (_event: { callId: string }) => {
+        AsyncStorage.setItem('@auto_rec_status', 'ON').catch(() => {});
+      },
+    );
+
+    const sub = telecomEventEmitter.addListener(
+      'onRecordingMissing',
+      (_event: { callId: string }) => {
+        // Ignore unanswered/very short calls — no recording is expected for those.
+        if (lastCallDurationRef.current < 3) return;
+        // An answered call left no recording → auto-record is off. Persist ground truth.
+        AsyncStorage.setItem('@auto_rec_status', 'OFF').catch(() => {});
+        if (recordingPromptShownRef.current) return;
+        recordingPromptShownRef.current = true;
+
+        Alert.alert(
+          'Turn on Auto Call Recording',
+          "That call wasn't recorded because Samsung's \"Auto record calls\" is off. " +
+            'This app can only read recordings your phone makes — it cannot turn the setting ' +
+            'on for you (Samsung blocks that).\n\n' +
+            'Tap Open Settings, then: Phone app → ⋮ (menu) → Settings → Record calls → ' +
+            'Auto record calls → All calls.',
+          [
+            { text: 'Later', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => { openCallRecordingSettings(); } },
+          ],
+        );
+      },
+    );
+
+    return () => {
+      sub.remove();
+      savedSub.remove();
     };
   }, [isSimulatorMode]);
 

@@ -11,14 +11,17 @@ import { HomeScreen } from './src/screens/HomeScreen';
 import { CallScreen } from './src/screens/CallScreen';
 
 function AppContent() {
-  const { isLoggedIn, callState } = useSocket();
+  const { isLoggedIn, callState, isSimulatorMode } = useSocket();
 
   // Route views based on active Auth Session and Active Call events
   if (!isLoggedIn) {
     return <LoginScreen />;
   }
 
-  if (callState !== 'IDLE') {
+  // In real GSM mode the call runs in the native Samsung phone UI, so we do NOT show our
+  // own call screen — the app stays on the dashboard. The in-app CallScreen is only used
+  // in Simulator Mode, which has no native call to display.
+  if (callState !== 'IDLE' && isSimulatorMode) {
     return <CallScreen />;
   }
 

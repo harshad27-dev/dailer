@@ -95,4 +95,38 @@ export const requestDefaultDialer = async (): Promise<string> => {
   return TelecomModule.requestDefaultDialer();
 };
 
+// Deep-links the user to Samsung's "Record calls / Auto record calls" setting. Samsung
+// guards that toggle behind its own signature permissions, so no third-party app can flip
+// it programmatically — this just lands the user one tap away. Resolves with the settings
+// target that opened (or a fallback identifier); never throws for a normal "no module".
+export const openCallRecordingSettings = async (): Promise<string> => {
+  if (!TelecomModule) return 'UNAVAILABLE';
+  try {
+    return await TelecomModule.openCallRecordingSettings();
+  } catch {
+    return 'FAILED';
+  }
+};
+
+export interface AutoRecordingStatus {
+  // Samsung's real "Auto record calls" toggle: 1 = on, 0 = off, -1 = not readable.
+  autoRecordSetting: number;
+  hasAccess: boolean;
+  dirExists: boolean;
+  count: number;
+  latestMtime: number;
+}
+
+// Best-effort read of whether Samsung auto call recording is working, inferred from the
+// recordings folder (the toggle itself is not readable by a third-party app).
+export const getAutoRecordingStatus = async (): Promise<AutoRecordingStatus> => {
+  const fallback: AutoRecordingStatus = { autoRecordSetting: -1, hasAccess: false, dirExists: false, count: 0, latestMtime: 0 };
+  if (!TelecomModule) return fallback;
+  try {
+    return await TelecomModule.getAutoRecordingStatus();
+  } catch {
+    return fallback;
+  }
+};
+
 export const telecomEventEmitter = TelecomModule ? new NativeEventEmitter(TelecomModule) : null;

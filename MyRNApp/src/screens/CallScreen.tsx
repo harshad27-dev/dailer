@@ -6,10 +6,10 @@ import {
   TouchableOpacity,
   TextInput,
   ScrollView,
-  SafeAreaView,
   StatusBar,
   Animated,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useSocket } from '../socket/socketContext';
 import { startCallRecording, stopCallRecording } from '../telecom/TelecomBridge';
 
@@ -22,8 +22,6 @@ export const CallScreen: React.FC = () => {
     isOnHold,
     isSpeaker,
     isSimulatorMode,
-    acceptCall,
-    rejectCall,
     endCall,
     toggleMute,
     toggleHold,
@@ -128,7 +126,7 @@ export const CallScreen: React.FC = () => {
   const getStatusLabel = () => {
     switch (callState) {
       case 'INITIATED':
-        return 'CRM CLICK-TO-CALL REQUEST';
+        return 'CONNECTING CALL...';
       case 'CALLING':
         return 'DIALING OUTBOUND...';
       case 'RINGING':
@@ -145,7 +143,7 @@ export const CallScreen: React.FC = () => {
   const dispositionsList = ['Interested', 'Follow Up Required', 'Not Interested', 'Wrong Number', 'Busy / Callback'];
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       <StatusBar barStyle="light-content" backgroundColor="#0B0F19" />
       
       {!showSummary ? (
@@ -187,22 +185,10 @@ export const CallScreen: React.FC = () => {
             </View>
           )}
 
-          {/* Action Controllers */}
+          {/* Action Controllers — calls auto-connect (no accept/decline gate), so the
+              in-call controls are shown for every active state. */}
           <View style={styles.controlsContainer}>
-            {callState === 'INITIATED' ? (
-              // Incoming Trigger Choices
-              <View style={styles.actionRowGrid}>
-                <TouchableOpacity style={[styles.roundBtn, styles.declineBtn]} onPress={rejectCall}>
-                  <Text style={styles.actionIcon}>✕</Text>
-                  <Text style={styles.actionBtnLabel}>Decline</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity style={[styles.roundBtn, styles.acceptBtn]} onPress={acceptCall}>
-                  <Text style={styles.actionIcon}>📞</Text>
-                  <Text style={styles.actionBtnLabel}>Accept & Call</Text>
-                </TouchableOpacity>
-              </View>
-            ) : (
+            {(
               // In-Call Functionalities
               <View style={styles.inCallControllers}>
                 {/* Audio Toggles Row */}

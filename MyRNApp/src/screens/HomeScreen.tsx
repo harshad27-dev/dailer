@@ -7,10 +7,13 @@ import {
   FlatList,
   Switch,
   ActivityIndicator,
-  SafeAreaView,
   StatusBar,
   Alert,
+  AppState,
+  Modal,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSocket } from '../socket/socketContext';
 import { ApiService, CallLog, CallStats } from '../services/api';
 import {
@@ -18,7 +21,12 @@ import {
   requestDefaultDialer,
   hasAllFilesAccess,
   requestAllFilesAccess,
+  openCallRecordingSettings,
+  getAutoRecordingStatus,
+  telecomEventEmitter,
 } from '../telecom/TelecomBridge';
+
+type RecState = 'ON' | 'OFF' | 'NO_ACCESS' | 'UNKNOWN';
 
 export const HomeScreen: React.FC = () => {
   const {
@@ -36,6 +44,48 @@ export const HomeScreen: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [permissionsStatus, setPermissionsStatus] = useState<string>('Checking...');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [recState, setRecState] = useState<RecState>('UNKNOWN');
+  // The blocking gate is shown whenever recording can't happen (OFF / NO_ACCESS) and the
+  // user hasn't dismissed it this session. It re-arms whenever recording becomes usable.
+  const [gateDismissed, setGateDismissed] = useState(false);
+  const recordingUsable = recState === 'ON';
+  const gateVisible = (recState === 'OFF' || recState === 'NO_ACCESS') && !gateDismissed;
+
+  // Determine whether Samsung auto call recording is working. Priority:
+  //   1. The last real call's outcome (persisted ground truth: '@auto_rec_status').
+  //   2. A folder scan (recordings present ⇒ on; folder empty/missing ⇒ likely off).
+  const refreshRecordingStatus = async () => {
+    try {
+      const scan = await getAutoRecordingStatus();
+
+      // Best case: the real Samsung toggle is readable — use it directly (updates the
+      // instant the user flips it, and needs no prior call to detect).
+      if (scan.autoRecordSetting === 1) {
+        setRecState('ON');
+        return;
+      }
+      if (scan.autoRecordSetting === 0) {
+        setRecState('OFF');
+        return;
+      }
+
+      // Toggle not readable (non-Samsung) — fall back to access + last-call outcome + folder.
+      if (!scan.hasAccess) {
+        setRecState('NO_ACCESS');
+        return;
+      }
+      const persisted = await AsyncStorage.getItem('@auto_rec_status'); // 'ON' | 'OFF' | null
+      if (persisted === 'ON' || persisted === 'OFF') {
+        setRecState(persisted);
+        return;
+      }
+      if (scan.count > 0) setRecState('ON');
+      else if (scan.dirExists) setRecState('UNKNOWN');
+      else setRecState('OFF');
+    } catch {
+      setRecState('UNKNOWN');
+    }
+  };
 
   const handleSetDefaultDialer = async () => {
     try {
@@ -43,6 +93,25 @@ export const HomeScreen: React.FC = () => {
       console.log('📱 Default dialer role status:', res);
     } catch (err: any) {
       console.warn('📱 Failed to request default dialer:', err);
+    }
+  };
+
+  const handleOpenAutoRecording = async () => {
+    try {
+      const res = await openCallRecordingSettings();
+      console.log('🎙️ Opened call recording settings:', res);
+    } catch (err: any) {
+      console.warn('🎙️ Failed to open call recording settings:', err);
+    }
+  };
+
+  // Primary action inside the blocking gate — deep-link to whatever is missing: the
+  // Samsung recording setting, or (if the folder isn't accessible) All-files access.
+  const handleGatePrimary = async () => {
+    if (recState === 'NO_ACCESS') {
+      await requestAllFilesAccess();
+    } else {
+      await openCallRecordingSettings();
     }
   };
 
@@ -89,10 +158,11 @@ export const HomeScreen: React.FC = () => {
       if (!granted) {
         Alert.alert(
           'Enable Call Recording Access',
-          'To save call recordings, this app needs "All files access" to read the phone\'s recording folder.\n\nAlso enable: Phone app → Settings → Record calls → Auto record calls.',
+          'To save call recordings, this app needs "All files access" to read the phone\'s recording folder.\n\nAlso enable: Phone app → ⋮ → Settings → Record calls → Auto record calls.',
           [
             { text: 'Later', style: 'cancel' },
-            { text: 'Open Settings', onPress: () => requestAllFilesAccess() },
+            { text: 'Auto Record', onPress: () => openCallRecordingSettings() },
+            { text: 'Grant Access', onPress: () => requestAllFilesAccess() },
           ],
         );
       }
@@ -103,12 +173,44 @@ export const HomeScreen: React.FC = () => {
     fetchDashboardData();
     checkPermissions();
     checkRecordingAccess();
+    refreshRecordingStatus();
   }, []);
+
+  // Live-update the recording status when a call ends (native tells us saved/missing).
+  useEffect(() => {
+    if (!telecomEventEmitter) return;
+    const saved = telecomEventEmitter.addListener('onRecordingSaved', () => refreshRecordingStatus());
+    const missing = telecomEventEmitter.addListener('onRecordingMissing', () => refreshRecordingStatus());
+    return () => {
+      saved.remove();
+      missing.remove();
+    };
+  }, []);
+
+  // Re-check the moment the app returns to the foreground — e.g. right after the user
+  // toggled "Auto record calls" in Samsung settings and switched back. Re-arm the gate so
+  // it blocks again if recording is still off.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        setGateDismissed(false);
+        refreshRecordingStatus();
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Once recording is usable, clear any prior dismissal so the gate re-arms if the user
+  // later turns recording back off.
+  useEffect(() => {
+    if (recordingUsable) setGateDismissed(false);
+  }, [recordingUsable]);
 
   const handleRefresh = () => {
     setRefreshing(true);
     fetchDashboardData();
     checkPermissions();
+    refreshRecordingStatus();
   };
 
   const renderHistoryItem = ({ item }: { item: CallLog }) => {
@@ -144,9 +246,47 @@ export const HomeScreen: React.FC = () => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       <StatusBar barStyle="light-content" backgroundColor="#0B0F19" />
-      
+
+      {/* Blocking gate — until call recording is usable, the dashboard is covered by a
+          dialog that deep-links straight to the setting. Dismissable, and it re-arms when
+          the app is reopened if recording is still off. */}
+      <Modal
+        visible={gateVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setGateDismissed(true)}
+      >
+        <View style={styles.gateOverlay}>
+          <View style={styles.gateCard}>
+            <Text style={styles.gateIcon}>🎙️</Text>
+            <Text style={styles.gateTitle}>
+              {recState === 'NO_ACCESS' ? 'File Access Required' : 'Turn On Auto Call Recording'}
+            </Text>
+            <Text style={styles.gateMessage}>
+              {recState === 'NO_ACCESS'
+                ? 'To save call recordings, grant this app "All files access" so it can read the phone\'s recording folder.'
+                : "Your calls won't be recorded because Samsung's \"Auto record calls\" is off. Enable it to continue:\n\nPhone → ⋮ → Settings → Record calls → Auto record calls → All calls."}
+            </Text>
+
+            <TouchableOpacity style={styles.gatePrimaryBtn} onPress={handleGatePrimary}>
+              <Text style={styles.gatePrimaryText}>
+                {recState === 'NO_ACCESS' ? 'Grant File Access ➔' : 'Open Recording Settings ➔'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.gateRecheckBtn} onPress={refreshRecordingStatus}>
+              <Text style={styles.gateRecheckText}>I've enabled it — Re-check</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity onPress={() => setGateDismissed(true)}>
+              <Text style={styles.gateDismissText}>Dismiss for now</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
       {/* App Header */}
       <View style={styles.header}>
         <View>
@@ -191,6 +331,22 @@ export const HomeScreen: React.FC = () => {
                 </View>
                 <Text style={styles.statusValueSub}>{permissionsStatus}</Text>
               </View>
+
+              <View style={styles.statusIndicatorRow}>
+                <View style={styles.indicatorLeft}>
+                  <View style={[styles.statusGlow, recState === 'ON' ? styles.glowConnected : styles.glowDisconnected]} />
+                  <Text style={styles.statusLabel}>Auto Call Recording</Text>
+                </View>
+                <Text style={[styles.statusValue, recState === 'ON' ? styles.textConnected : styles.textDisconnected]}>
+                  {recState === 'ON'
+                    ? 'Active ✓'
+                    : recState === 'OFF'
+                    ? 'Off'
+                    : recState === 'NO_ACCESS'
+                    ? 'No Access'
+                    : 'Unknown'}
+                </Text>
+              </View>
             </View>
 
             {/* Default Dialer Setup Button */}
@@ -200,6 +356,26 @@ export const HomeScreen: React.FC = () => {
                 <View style={styles.dialerRoleTextContainer}>
                   <Text style={styles.dialerRoleTitle}>Default Dialer Role</Text>
                   <Text style={styles.dialerRoleDesc}>Tap to set as default phone app to record calls.</Text>
+                </View>
+                <Text style={styles.dialerRoleArrow}>➔</Text>
+              </TouchableOpacity>
+            )}
+
+            {/* Auto Call Recording Setup Button — deep-links to Samsung's setting.
+                We can't toggle it programmatically (Samsung blocks that), so this
+                jumps the user straight to the Phone app to enable it. */}
+            {!isSimulatorMode && (
+              <TouchableOpacity style={styles.dialerRoleBtn} onPress={handleOpenAutoRecording}>
+                <Text style={styles.dialerRoleIcon}>🎙️</Text>
+                <View style={styles.dialerRoleTextContainer}>
+                  <Text style={styles.dialerRoleTitle}>
+                    Auto Call Recording — {recState === 'ON' ? 'Active ✓' : recState === 'OFF' ? 'Off' : recState === 'NO_ACCESS' ? 'No Access' : 'Unknown'}
+                  </Text>
+                  <Text style={styles.dialerRoleDesc}>
+                    {recState === 'ON'
+                      ? 'Samsung is recording calls. Tap to review the setting.'
+                      : 'Recordings only save if Samsung auto-record is ON. Tap → Phone → ⋮ → Settings → Record calls.'}
+                  </Text>
                 </View>
                 <Text style={styles.dialerRoleArrow}>➔</Text>
               </TouchableOpacity>
@@ -270,6 +446,72 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#0B0F19',
+  },
+  // ── Blocking recording gate ──
+  gateOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(5, 8, 15, 0.92)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
+  gateCard: {
+    width: '100%',
+    backgroundColor: '#141B2D',
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: '#273449',
+    padding: 26,
+    alignItems: 'center',
+  },
+  gateIcon: {
+    fontSize: 44,
+    marginBottom: 12,
+  },
+  gateTitle: {
+    fontSize: 21,
+    fontWeight: '700',
+    color: '#F8FAFC',
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  gateMessage: {
+    fontSize: 14,
+    lineHeight: 21,
+    color: '#94A3B8',
+    textAlign: 'center',
+    marginBottom: 24,
+  },
+  gatePrimaryBtn: {
+    width: '100%',
+    backgroundColor: '#6366F1',
+    paddingVertical: 15,
+    borderRadius: 14,
+    alignItems: 'center',
+  },
+  gatePrimaryText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  gateRecheckBtn: {
+    width: '100%',
+    paddingVertical: 13,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#334155',
+    alignItems: 'center',
+    marginTop: 12,
+  },
+  gateRecheckText: {
+    color: '#CBD5E1',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  gateDismissText: {
+    color: '#64748B',
+    fontSize: 14,
+    marginTop: 18,
   },
   header: {
     flexDirection: 'row',
